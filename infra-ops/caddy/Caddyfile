@@ -1,0 +1,76 @@
+# Borde TLS del sistema — Caddy termina HTTPS para TODAS las superficies web.
+#
+# Con un dominio público (DOMINIO_PUBLICO), Caddy obtiene y renueva solo el
+# certificado de Let's Encrypt (necesita los puertos 80 y 443 alcanzables).
+# Sin la variable (desarrollo local) sirve `localhost` con un certificado
+# interno autofirmado.
+#
+# Enrutamiento por prefijo (una sola origin => sin CORS entre superficies):
+#   /api/*      → gateway (identificación, fallos, expedientes, gobernanza)
+#   /consulta/* → ms-persistencia (API pública de consulta del portal)
+#   /*          → portal público
+{$DOMINIO_PUBLICO:localhost} {
+	encode gzip
+
+	# Cabeceras de seguridad comunes a TODAS las superficies.
+	header {
+		# HTTPS siempre (el navegador recordará usar TLS un año).
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		# Caddy no delata su versión.
+		-Server
+	}
+
+	# CSP estricta para las superficies JUDICIALES (todo MENOS /grafana). Se
+	# aplica con matcher de exclusión, no en el bloque global: si estuviera en
+	# el bloque global le ganaría a la CSP propia de /grafana (dos operaciones
+	# 'set' sobre la misma ruta → gana la global) y rompería su UI. Grafana
+	# recibe su propia CSP en su handle. Defensa en profundidad contra XSS:
+	# el navegador solo ejecuta scripts de esta misma origin (bundles de Vite,
+	# sin inline); 'unsafe-inline' se concede SOLO a estilos.
+	@judicial not path /grafana /grafana/*
+	header @judicial Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+
+	handle_path /api/* {
+		reverse_proxy gateway:8080
+	}
+
+	handle_path /consulta/* {
+		reverse_proxy persistencia:8081
+	}
+
+	# Grafana (observabilidad) bajo /grafana, con su propio login. La CSP
+	# estricta del sitio rompería su UI (usa scripts inline); dentro de esta
+	# ruta se retira y manda la CSP propia de Grafana. Es una consola interna
+	# autenticada, no una superficie pública.
+	# El prefijo se pasa INTACTO (handle, no handle_path): con
+	# serve_from_sub_path=true Grafana espera recibir /grafana/... tal cual;
+	# si el proxy lo recorta, Grafana redirige a la ruta con prefijo y se
+	# produce un bucle infinito (aprendido a las malas).
+	handle /grafana {
+		redir /grafana/ 308
+	}
+	handle /grafana/* {
+		# CSP propia de Grafana: su app arranca con scripts inline, así que la
+		# global estricta (excluida arriba por matcher) no aplica aquí. Sigue
+		# siendo same-origin (nada externo); solo se permite inline/eval dentro
+		# de esta consola interna autenticada de observabilidad.
+		header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'"
+		reverse_proxy grafana:3000
+	}
+
+	# Consola institucional por rol (login OIDC). El bundle usa base /app/; se
+	# quita el prefijo para que nginx sirva los assets desde su raíz.
+	handle /app {
+		redir /app/ 308
+	}
+	handle_path /app/* {
+		reverse_proxy consola:8080
+	}
+
+	handle {
+		reverse_proxy portal:8080
+	}
+}

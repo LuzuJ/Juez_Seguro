@@ -1,0 +1,89 @@
+trigger:
+  branches:
+    include:
+      - Develop
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+
+# Descargar el repositorio completo
+- checkout: self
+  fetchDepth: 0
+  clean: true
+
+# Mostrar dónde están los proyectos del repositorio
+- bash: |
+    set -euo pipefail
+
+    echo "========================================"
+    echo "Ruta del repositorio:"
+    echo "$(Build.SourcesDirectory)"
+    echo "========================================"
+
+    echo "Archivos principales encontrados:"
+
+    find "$(Build.SourcesDirectory)" \
+      \( \
+        -name "go.mod" \
+        -o -name "Cargo.toml" \
+        -o -name "package.json" \
+        -o -name "Dockerfile" \
+        -o -name "docker-compose.yml" \
+        -o -name "docker-compose.yaml" \
+        -o -name "compose.yml" \
+        -o -name "compose.yaml" \
+      \) \
+      -not -path "*/node_modules/*" \
+      -not -path "*/target/*" \
+      -not -path "*/vendor/*" \
+      -print
+  displayName: 'Detectar estructura del proyecto'
+
+# Buscar, compilar y probar todos los módulos Go
+- bash: |
+    set -euo pipefail
+
+    echo "Versión de Go instalada:"
+    go version
+
+    mapfile -t GO_MODULES < <(
+      find "$(Build.SourcesDirectory)" \
+        -type f \
+        -name "go.mod" \
+        -not -path "*/vendor/*"
+    )
+
+    if [ "${#GO_MODULES[@]}" -eq 0 ]; then
+      echo "ERROR: No se encontró ningún archivo go.mod."
+      echo "Revisa si el código Go está subido al repositorio."
+      exit 1
+    fi
+
+    echo "Módulos Go encontrados:"
+    printf '%s\n' "${GO_MODULES[@]}"
+
+    for GO_MOD in "${GO_MODULES[@]}"; do
+      MODULE_DIR="$(dirname "$GO_MOD")"
+
+      echo ""
+      echo "========================================"
+      echo "Procesando módulo Go:"
+      echo "$MODULE_DIR"
+      echo "========================================"
+
+      pushd "$MODULE_DIR"
+
+      echo "Descargando dependencias..."
+      go mod download
+
+      echo "Ejecutando pruebas..."
+      go test ./...
+
+      echo "Compilando proyecto..."
+      go build ./...
+
+      popd
+    done
+  displayName: 'Compilar y probar módulos Go'

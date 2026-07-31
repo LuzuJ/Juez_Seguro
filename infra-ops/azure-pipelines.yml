@@ -1,0 +1,165 @@
+# CI — El Juez Seguro (tarea 0.2)
+# Escaneos obligatorios según contexto_juez_seguro.md §5: Gitleaks, GoSec y Cargo Audit.
+# Las etapas Go/Rust/TS toleran el estado de esqueleto del repo: si un dominio aún no
+# tiene fuentes, lo reportan y terminan en verde sin omitir los escaneos existentes.
+
+trigger:
+  branches:
+    include:
+      - main
+      - Develop
+
+pr:
+  branches:
+    include:
+      - main
+      - Develop
+
+# Agente self-hosted (infra-ops/agente/) mientras llega el parallelism grant de
+# Microsoft. Con el grant activo, revertir a: vmImage: 'ubuntu-latest'.
+pool:
+  name: 'SelfHosted'
+
+variables:
+  GO_VERSION: '1.26.5'
+  GITLEAKS_VERSION: '8.18.4'
+  NODE_VERSION: '22.x'
+
+stages:
+  - stage: SeguridadSecretos
+    displayName: 'Gitleaks — detección de secretos'
+    jobs:
+      - job: Gitleaks
+        displayName: 'Escanear historial completo'
+        steps:
+          - checkout: self
+            fetchDepth: "0"
+          - script: |
+              set -euo pipefail
+              # Si el agente ya trae gitleaks (recomendado: pre-instalado en la
+              # imagen infra-ops/agente/), se usa y se evita la descarga.
+              if command -v gitleaks >/dev/null 2>&1; then
+                cp "$(command -v gitleaks)" ./gitleaks
+              else
+                # Descarga con reintentos: tolera fallos transitorios de red/DNS
+                # del agente self-hosted (curl exit 6 = host no resuelto).
+                curl -sSfL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 15 \
+                  -o gitleaks.tar.gz \
+                  "https://github.com/gitleaks/gitleaks/releases/download/v$(GITLEAKS_VERSION)/gitleaks_$(GITLEAKS_VERSION)_linux_x64.tar.gz"
+                tar -xzf gitleaks.tar.gz gitleaks
+              fi
+              ./gitleaks detect \
+                --source . \
+                --no-banner \
+                --redact \
+                --report-format sarif \
+                --report-path "$(Build.ArtifactStagingDirectory)/gitleaks.sarif"
+            displayName: 'gitleaks detect'
+          - task: PublishBuildArtifacts@1
+            condition: always()
+            displayName: 'Publicar reporte SARIF'
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+              ArtifactName: 'reportes-seguridad'
+
+  - stage: BackendGo
+    displayName: 'Go — build, tests y GoSec'
+    dependsOn: []
+    jobs:
+      - job: Go
+        steps:
+          - task: GoTool@0
+            displayName: 'Instalar Go $(GO_VERSION)'
+            inputs:
+              version: '$(GO_VERSION)'
+          - script: |
+              set -euo pipefail
+              if [ -z "$(git ls-files '*.go')" ]; then
+                echo "El módulo Go aún no contiene fuentes; build/test/SAST quedan sin objetivo."
+                exit 0
+              fi
+              go vet ./...
+              go build ./...
+              # -coverprofile genera el reporte de cobertura de Go; lo consumen la
+              # publicación de cobertura de Azure y, cuando se active, SonarCloud.
+              go test ./... -count=1 -covermode=atomic -coverprofile="$(Build.SourcesDirectory)/coverage.out"
+            displayName: 'go vet / build / test'
+          - script: |
+              set -euo pipefail
+              if [ -z "$(git ls-files '*.go')" ]; then
+                echo "Sin fuentes Go; sin cobertura que convertir."
+                exit 0
+              fi
+              # Convierte el perfil nativo de Go a Cobertura, el formato que
+              # entiende la pestaña de cobertura de Azure DevOps.
+              go install github.com/boumenot/gocover-cobertura@latest
+              "`go env GOPATH`/bin/gocover-cobertura" < "$(Build.SourcesDirectory)/coverage.out" > "$(Build.SourcesDirectory)/coverage.xml"
+              # Reporte HTML navegable con la herramienta nativa de Go (sin .NET);
+              # se publica como index.html para que la pestaña Code Coverage lo pinte.
+              mkdir -p "$(Build.SourcesDirectory)/coverage-html"
+              go tool cover -html="$(Build.SourcesDirectory)/coverage.out" -o "$(Build.SourcesDirectory)/coverage-html/index.html"
+            displayName: 'Cobertura (XML de Cobertura + HTML de Go)'
+          - task: PublishCodeCoverageResults@1
+            displayName: 'Publicar cobertura en Azure'
+            inputs:
+              codeCoverageTool: 'Cobertura'
+              summaryFileLocation: '$(Build.SourcesDirectory)/coverage.xml'
+              reportDirectory: '$(Build.SourcesDirectory)/coverage-html'
+          - script: |
+              set -euo pipefail
+              if [ -z "$(git ls-files '*.go')" ]; then
+                echo "Sin fuentes Go; GoSec sin objetivo."
+                exit 0
+              fi
+              go install github.com/securego/gosec/v2/cmd/gosec@latest
+              "`go env GOPATH`/bin/gosec" ./...
+            displayName: 'GoSec (SAST)'
+
+  - stage: ClienteRust
+    displayName: 'Rust — formato y Cargo Audit'
+    dependsOn: []
+    jobs:
+      - job: Rust
+        steps:
+          - script: |
+              set -euo pipefail
+              # La imagen del agente (infra-ops/agente/) ya trae stable + rustfmt.
+              # NO se hace `rustup update` (descarga por red): el agente self-hosted
+              # puede no tener red y eso rompía el paso (exit 1). Solo se selecciona
+              # el toolchain y se verifica que rustfmt esté disponible.
+              rustup default stable 2>/dev/null || true
+              rustup component add rustfmt 2>/dev/null || true
+              rustc --version
+              cargo fmt --version
+            displayName: 'Toolchain Rust estable'
+          - script: |
+              set -euo pipefail
+              cd cliente-magistrado/src-tauri
+              cargo fmt --all -- --check
+            displayName: 'cargo fmt --check'
+          - script: |
+              set -euo pipefail
+              cargo install cargo-audit --locked
+              cd cliente-magistrado/src-tauri
+              if [ ! -f Cargo.lock ]; then
+                cargo generate-lockfile
+              fi
+              cargo audit
+            displayName: 'cargo audit'
+
+  - stage: ClienteTS
+    displayName: 'TypeScript — compilación estricta'
+    dependsOn: []
+    jobs:
+      - job: TypeScript
+        steps:
+          - task: NodeTool@0
+            displayName: 'Instalar Node $(NODE_VERSION)'
+            inputs:
+              versionSpec: '$(NODE_VERSION)'
+          - script: |
+              set -euo pipefail
+              cd cliente-magistrado
+              npm ci
+              npx tsc --noEmit
+            displayName: 'npm ci + tsc --noEmit'
